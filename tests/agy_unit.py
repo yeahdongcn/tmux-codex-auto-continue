@@ -88,19 +88,50 @@ def main() -> None:
     assert not state.ready(new)
     assert PaneState("pane-b").ready(new)
 
-    # Network and 429 retries remain immediate even at the 403 limit.
-    for kind in ("network", "429"):
-        other = Event(kind, kind)
-        assert state.ready(other)
-        assert not state.ready(new)
-        state.submitted(other)
-        assert not state.ready(other)
-        assert not state.ready(verify)
-        for i in range(3):
-            failure = Event("403", f"{kind}-{i}")
-            assert state.ready(failure)
-            state.submitted(failure)
-        assert not state.ready(new)
+    # Network failures bypass the shared limit without changing its deadline.
+    other = Event("network", "network")
+    assert state.ready(other)
+    deadline = state.deadline
+    state.submitted(other)
+    assert not state.ready(other)
+    assert state.deadline == deadline
+    assert not state.ready(new)
+    assert not state.ready(Event("429", "limit"))
+
+    # Replay a run of 11 fresh 429 IDs at four-minute intervals. The same
+    # policy applies when the error codes switch between attempts.
+    for kinds in (("429",), ("403",), ("403", "429")):
+        burst = PaneState("burst")
+        sent = []
+        with patch.dict(PaneState.ready.__globals__, {"now": lambda: clock}):
+            for i in range(11):
+                clock = 100 + i * 240
+                error = Event(kinds[i % len(kinds)], f"id-{i}")
+                if burst.ready(error):
+                    burst.submitted(error)
+                    sent.append(i)
+            assert sent == [0, 1, 2]
+            checkpoint = burst.checkpoint()
+            assert "id-2" not in checkpoint
+            assert PaneState.restore("other", checkpoint).ready(error)
+            burst = PaneState.restore("burst", checkpoint)
+            clock = 100 + 2 * 240 + 3599.999
+            assert not burst.ready(error)
+            clock += 0.001
+            assert not burst.ready(None)
+            assert not burst.ready(Event(kinds[0], "id-2"))
+            assert burst.ready(error)
+            # A late, successful submission starts a full hour from the
+            # actual send. A failed final guard consumes no retry.
+            clock += 120
+            assert burst.ready(error)
+            burst.submitted(error)
+            clock += 3599
+            assert not burst.ready(new)
+            clock += 1
+            assert not burst.ready(error)
+            assert burst.ready(new)
+
     # One clean frame amid redraws, a draft, a busy turn or an unsupported
     # error must not replenish the retry count.
     y = len(idle_text.splitlines()) - 3

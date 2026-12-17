@@ -104,24 +104,27 @@ action sends `Continue` and a real Enter to the matching pane.
 
 | Live agy warning | When to send |
 | --- | --- |
-| `Error code: 403` with `Verify your account to continue.` | Immediately, up to three retries per sequence of consecutive verification failures |
+| `Error code: 403` with `Verify your account to continue.` | Three immediate retries shared with 429, then at most once per hour |
 | `There was a network issue connecting to the server, please try again.` | Immediately |
-| `Error code: 429` or `429 Too Many Requests` | Immediately |
+| `Error code: 429` or `429 Too Many Requests` | Three immediate retries shared with verification 403, then at most once per hour |
 
 A retry requires the same warning and UUID-style `Error ID` directly above
 an empty `>` prompt with the `? for shortcuts` footer. The watcher skips other
 403s, drafts, copy mode, linked windows and synchronized panes.
 
-Each pane tracks its own retries. The first verification 403 triggers one
-`Continue` and Enter. If that retry fails with a new verification error ID,
-the watcher retries again, up to three sends in total. A fourth consecutive
-403 gets no input. Account verification may still require manual action.
+Within each pane, verification 403s and 429s share one count. The watcher
+sends one `Continue` and Enter per new error ID. After the third send, it
+waits at least one hour from that send before retrying a live, unsent error.
+Each later retry starts another hour of waiting. A deadline alone never
+triggers input. Network errors retry immediately without changing the count
+or the deadline. Account verification may still require manual action.
 
-The count resets after two consecutive polls show normal output and an
-idle prompt, or after a retry for a network error or 429. The watcher keeps
-the count and the last 128 submitted IDs in memory for each agy process.
-It skips those IDs even after the counter resets. Restarting agy or the
-watcher clears this history.
+Two consecutive polls showing normal output and an idle prompt reset the
+count and deadline. A new agy process starts fresh. Restarting the watcher
+for the same agy process preserves the 403/429 count, deadline and a hash
+of the most recently retried 403/429 ID in the pane option
+`@agy-auto-continue-retry`. The watcher also remembers the last 128
+submitted IDs in memory per pane.
 
 Use the independent agy switch to pause or resume all agy retries. The Codex
 shortcut (`prefix` + `A`) continues to control Codex only.

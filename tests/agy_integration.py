@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import runpy
 import select
 import shutil
 import subprocess
@@ -41,7 +42,12 @@ def fake_agy(screen: Path) -> None:
                     output += "\r\n"
                 else:
                     number = int(current)
-                    message = {1: NETWORK, 2: NETWORK, 3: LIMIT}.get(number, VERIFY)
+                    if number in (1, 2, 9):
+                        message = NETWORK
+                    elif number == 3 or number >= 10:
+                        message = LIMIT
+                    else:
+                        message = VERIFY
                     output = (
                         f"⚠ {message}\r\n"
                         f"Error ID: 12345678-abcd-4abc-b123-123456789abc-{10000 + number}"
@@ -115,6 +121,26 @@ def main() -> None:
                 (name, expected, data, tmux("capture-pane", "-p", "-t", name))
             )
 
+        clock = root / "clock"
+        epoch = int(time.time())
+
+        def set_clock(seconds: int) -> None:
+            temporary = clock.with_suffix(".tmp")
+            temporary.write_text(str(epoch + seconds))
+            temporary.replace(clock)
+
+        def start_with_clock() -> subprocess.Popen:
+            return subprocess.Popen(
+                [
+                    sys.executable,
+                    str(Path(__file__).resolve()),
+                    "--watch",
+                    socket,
+                    str(clock),
+                ],
+                env=env,
+            )
+
         watcher = None
         try:
             other = SESSION + "_other"
@@ -177,7 +203,9 @@ def main() -> None:
             expect_keys(b"Continue\r" * 3, "verification")
             screen.write_text("7")
             time.sleep(1.2)
-            assert "123456789abc-10007" in tmux("capture-pane", "-p", "-t", verification)
+            assert "123456789abc-10007" in tmux(
+                "capture-pane", "-p", "-t", verification
+            )
             expect_keys(b"Continue\r" * 3, "verification")
 
             # Another pane still retries, and a completed turn allows the
@@ -191,6 +219,61 @@ def main() -> None:
             expect_keys(b"Continue\r" * 3, "verification")
             screen.write_text("8")
             expect_keys(b"Continue\r" * 4, "verification")
+
+            # 403 and 429 share three attempts. A network retry still works
+            # during cooldown without granting a fresh quota.
+            screen = root / SESSION  # Already submitted 403, network and 429.
+            screen.write_text("4")
+            expect_keys(b"Continue\r" * 4)
+            screen.write_text("9")
+            expect_keys(b"Continue\r" * 5)
+            screen.write_text("10")
+            time.sleep(1.2)
+            assert "123456789abc-10010" in tmux("capture-pane", "-p", "-t", pane)
+            expect_keys(b"Continue\r" * 5)
+
+            # Exercise real tmux sends and watcher restarts with a virtual
+            # clock. Separate the first three timestamps so the deadline
+            # must be measured from the third send.
+            watcher.terminate()
+            watcher.wait(timeout=5)
+            tmux("set-option", "-g", "@agy-auto-continue", "off")
+            limits = create("limits", "10")
+            tmux("set-option", "-t", limits, "@agy-auto-continue", "on")
+            screen = root / "limits"
+            set_clock(0)
+            watcher = start_with_clock()
+            expect_keys(b"Continue\r", "limits")
+            set_clock(10)
+            screen.write_text("11")
+            expect_keys(b"Continue\r" * 2, "limits")
+            set_clock(20)
+            screen.write_text("12")
+            expect_keys(b"Continue\r" * 3, "limits")
+            time.sleep(0.6)  # Keep the clock stable until the send is recorded.
+            set_clock(30)
+            screen.write_text("13")
+            time.sleep(1.2)
+            assert "123456789abc-10013" in tmux("capture-pane", "-p", "-t", limits)
+            expect_keys(b"Continue\r" * 3, "limits")
+
+            watcher.terminate()
+            watcher.wait(timeout=5)
+            set_clock(20 + 3599)
+            watcher = start_with_clock()
+            time.sleep(1.2)
+            expect_keys(b"Continue\r" * 3, "limits")
+            set_clock(20 + 3600)
+            expect_keys(b"Continue\r" * 4, "limits")
+            screen.write_text("14")
+            time.sleep(1.2)
+            assert "123456789abc-10014" in tmux("capture-pane", "-p", "-t", limits)
+            expect_keys(b"Continue\r" * 4, "limits")
+            set_clock(20 + 2 * 3600 - 1)
+            time.sleep(1.2)
+            expect_keys(b"Continue\r" * 4, "limits")
+            set_clock(20 + 2 * 3600)
+            expect_keys(b"Continue\r" * 5, "limits")
             print("agy-integration: PASS")
         finally:
             if watcher is not None and watcher.poll() is None:
@@ -202,5 +285,9 @@ def main() -> None:
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--fake-agy"]:
         fake_agy(Path(sys.argv[2]))
+    elif sys.argv[1:2] == ["--watch"]:
+        watch = runpy.run_path(str(WATCHER))["watch"]
+        watch.__globals__["now"] = lambda: float(Path(sys.argv[3]).read_text())
+        raise SystemExit(watch(sys.argv[2]))
     else:
         main()
