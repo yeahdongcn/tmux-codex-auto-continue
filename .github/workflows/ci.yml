@@ -28,6 +28,11 @@ jobs:
           python bin/tmux-codex-auto-continue --self-test
           python tests/worked_integration.py
           python tests/install_integration.py
+          python tests/agy_unit.py
+          python tests/agy_integration.py
+          python tests/agy_install_integration.py
+          python -m py_compile bin/tmux-agy-auto-continue tests/agy_*.py
+          ruff check bin/tmux-agy-auto-continue tests/agy_*.py
           python -m py_compile bin/tmux-codex-auto-continue
           python -m py_compile tests/worked_integration.py
           python -m py_compile tests/install_integration.py
@@ -38,4 +43,4 @@ jobs:
           printf '%s  %s\n' "$(sed -n 's/^WATCHER_SHA256=//p' install.sh)" bin/tmux-codex-auto-continue | sha256sum --check --status
           sha256sum --check SHA256SUMS
       - name: Shell checks
-        run: shellcheck install.sh uninstall.sh tmux-codex-auto-continue.tmux
+        run: shellcheck install.sh install-agy.sh uninstall.sh tmux-codex-auto-continue.tmux

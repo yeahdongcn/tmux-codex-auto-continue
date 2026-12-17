@@ -7,7 +7,10 @@
 An unofficial Linux tmux watcher that recovers interrupted Codex CLI turns,
 selected retry states, and Codex's **Keep waiting** safety-buffering choice.
 
-It watches only verified Codex panes and submits a guarded recovery command with
+For [agy recovery](#optional-agy-recovery), this checkout also provides an
+independent watcher with its own tmux option and installer.
+
+The Codex watcher monitors verified Codex panes and submits a guarded recovery command with
 a real Enter when the evidence is strong enough. Ordinary interrupted turns use
 `Continue`; a retry-limited recoverable Goal uses `/goal resume`, while every
 other current 429 uses `Continue`. It never creates, renames, restarts, closes,
@@ -15,7 +18,7 @@ or kills a tmux session or pane; it only injects documented input into an
 already-running Codex pane.
 
 > [!WARNING]
-> This plugin injects keys into a verified Codex pane. Retrying an interrupted
+> The Codex watcher injects keys into a verified Codex pane. Retrying an interrupted
 > turn or accepting **Keep waiting** can keep a session running and consume
 > additional time or tokens. Read the behavior and safety sections below, and
 > use the toggle key (`prefix` + `A` by default) as the emergency stop. This
@@ -76,6 +79,56 @@ curl --proto '=https' --tlsv1.2 -fsSL \
   https://raw.githubusercontent.com/yeahdongcn/tmux-codex-auto-continue/v0.2.3/install.sh \
   | sh -s -- --no-config
 ```
+
+## Optional agy recovery
+
+Install from a local checkout with Linux, Python 3.10+, tmux and the native
+`~/.local/bin/agy` executable. The pinned Codex installer above covers Codex only.
+
+```sh
+./install-agy.sh
+```
+
+This installs `~/.local/bin/tmux-agy-auto-continue` and adds an independent
+startup block in `~/.tmux.conf` for future tmux servers. To activate it on an
+existing server without reloading the rest of the config, run these two commands.
+
+```sh
+tmux set-option -g @agy-auto-continue on
+tmux run-shell -b 'umask 077; mkdir -p "$HOME/.cache" && exec "$HOME/.local/bin/tmux-agy-auto-continue" --socket #{q:socket_path} >> "$HOME/.cache/tmux-agy-auto-continue.log" 2>&1'
+```
+
+One watcher discovers existing and future agy panes on that server regardless
+of session name. It checks the visible English UI every 0.5 seconds. Each
+action sends `Continue` and a real Enter to the matching pane.
+
+| Live agy warning | When to send |
+| --- | --- |
+| `Error code: 403` with `Verify your account to continue.` | One hour from first observing this error at an idle prompt |
+| `There was a network issue connecting to the server, please try again.` | Immediately |
+| `Error code: 429` or `429 Too Many Requests` | Immediately |
+
+A retry requires the same warning and UUID-style `Error ID` directly above
+an empty `>` prompt with the `? for shortcuts` footer. If the turn has resumed,
+the old deadline cannot trigger a send. Other 403s, drafts, copy mode, linked
+windows and synchronized panes are skipped. A new ID can trigger a new retry,
+so repeated errors can consume additional requests. Verification may still
+require manual action. Deadlines and the most recent 128 submitted IDs per
+pane are kept in memory. On watcher restart, a still-visible error is treated
+as newly observed.
+
+Use the independent agy switch to pause or resume all agy retries. The Codex
+shortcut (`prefix` + `A`) continues to control Codex only.
+
+```sh
+tmux set-option -g @agy-auto-continue off
+tmux set-option -g @agy-auto-continue on
+tail -f ~/.cache/tmux-agy-auto-continue.log
+```
+
+To uninstall, turn off the option on running servers, then run
+`./install-agy.sh --uninstall` from the checkout. The installer only edits its
+own block and executable. A running watcher exits with its tmux server.
 
 ## Automatic behavior
 
@@ -330,13 +383,17 @@ command), or remove its plugin directory manually.
 python3 bin/tmux-codex-auto-continue --self-test
 python3 tests/worked_integration.py
 python3 tests/install_integration.py
+python3 tests/agy_unit.py
+python3 tests/agy_integration.py
+python3 tests/agy_install_integration.py
+ruff check bin/tmux-agy-auto-continue tests/agy_*.py
 python3 -m py_compile bin/tmux-codex-auto-continue
 python3 -m py_compile tests/worked_integration.py
 python3 -m py_compile tests/install_integration.py
 ruff check bin/tmux-codex-auto-continue
 ruff check tests/worked_integration.py
 ruff check tests/install_integration.py
-shellcheck install.sh uninstall.sh tmux-codex-auto-continue.tmux
+shellcheck install.sh install-agy.sh uninstall.sh tmux-codex-auto-continue.tmux
 sha256sum --check SHA256SUMS
 ```
 

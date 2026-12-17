@@ -1,6 +1,6 @@
 # Security policy
 
-This plugin injects input only into a pane whose foreground process group has
+The Codex watcher injects input only into a pane whose foreground process group has
 been verified as a native npm-installed Codex CLI process. Please do not submit
 changes that weaken this to pane titles, `pane_current_command`, arbitrary
 regular expressions, or shell-configured commands.
@@ -44,3 +44,15 @@ ordinary user input is never overwritten.
 Submitting either recovery input does not bypass Codex/OpenAI safety controls
 or grant Trusted Access; a repeated refusal can cause another retry until the
 watcher is disabled.
+
+## Optional agy watcher
+
+The separately installed agy watcher verifies the foreground process group
+leader against the native `~/.local/bin/agy` executable using Linux `/proc`.
+It checks the live warning, Error ID, empty prompt and idle footer twice. It
+also checks the target IDs, cursor, mode, input flags and effective
+`@agy-auto-continue` option in tmux immediately before sending `Continue`
+and Enter. It skips linked windows and synchronized panes. As with any
+terminal automation, a concurrent keystroke or change of foreground process
+can race the final checks. Pause with `tmux set -g @agy-auto-continue off`
+before typing into a failed turn. Logs omit pane contents and error IDs.

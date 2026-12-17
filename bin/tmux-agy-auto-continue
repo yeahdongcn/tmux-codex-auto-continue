@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""Watch native agy panes on a single tmux server, independently of Codex."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import os
+import re
+import subprocess
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+
+POLL_SECONDS = 0.5
+VERIFY_DELAY = 60 * 60
+NETWORK = "There was a network issue connecting to the server, please try again."
+ERROR_ID = re.compile(
+    r"Error ID: ([\da-fA-F]{8}(?:-[\da-fA-F]{4}){3}-[\da-fA-F]{12}(?:-\d+)?)"
+)
+VERIFY = re.compile(
+    r"""Error code: 403 - \{['"]error['"]:\s*\{['"]message['"]:\s*"""
+    r"""['"]Verify your account to continue\.['"](?:,.*)?\}\}"""
+)
+LIMIT = re.compile(
+    r"(?:Error code: 429(?: Too Many Requests)?|429 Too Many Requests)(?: - .+)?"
+)
+# Compare these fields again server-side before injecting any input.
+REQUIRED = {
+    "pane_current_command": "agy",
+    "pane_dead": "0",
+    "pane_in_mode": "0",
+    "pane_input_off": "0",
+    "window_linked": "0",
+    "pane_synchronized": "0",
+    "synchronize-panes": "0",
+    "cursor_flag": "1",
+    "cursor_x": "2",
+    "@agy-auto-continue": "on",
+}
+FIELDS = (
+    "pid",
+    "session_id",
+    "window_id",
+    "pane_id",
+    "pane_pid",
+    "cursor_y",
+    "pane_width",
+    "pane_height",
+    *REQUIRED,
+)
+FORMAT = "|".join("#{" + name + "}" for name in FIELDS)
+
+
+def log(message: str) -> None:
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), message, flush=True)
+
+
+def tmux(socket: str, *args: str) -> str | None:
+    result = subprocess.run(
+        ["tmux", "-S", socket, *args],
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    return result.stdout if result.returncode == 0 else None
+
+
+def proc_stat(pid: int) -> tuple[int, int, str]:
+    raw = Path(f"/proc/{pid}/stat").read_text()
+    fields = raw[raw.rindex(")") + 2 :].split()
+    return int(fields[2]), int(fields[5]), fields[19]
+
+
+def agy_identity(pane_pid: int) -> str | None:
+    """Require the installed agy binary to lead this tty's foreground group."""
+    try:
+        _, fg, pane_start = proc_stat(pane_pid)
+        if fg <= 0:
+            return None
+        group, tty_fg, start = proc_stat(fg)
+        proc = Path(f"/proc/{fg}")
+        if (group, tty_fg) != (fg, fg) or proc.stat().st_uid != os.getuid():
+            return None
+        exe = proc / "exe"
+        if not exe.samefile(Path.home() / ".local/bin/agy"):
+            return None
+        if proc_stat(pane_pid)[1:] != (fg, pane_start):
+            return None
+        return f"{pane_pid}:{pane_start}:{fg}:{start}"
+    except (IndexError, OSError, ValueError):
+        return None
+
+
+@dataclass(frozen=True)
+class Event:
+    kind: str
+    error_id: str
+
+
+def terminal_event(screen: str, y: int) -> Event | None:
+    """Inspect only the error immediately above agy's empty live composer."""
+    rows = [line.rstrip() for line in screen.splitlines()]
+    if y < 4 or y + 2 >= len(rows) or rows[y] != ">":
+        return None
+    if not re.fullmatch("─{20,}", rows[y - 1]) or rows[y + 1] != rows[y - 1]:
+        return None
+    if not re.fullmatch(r"\? for shortcuts(?: +.*)?", rows[y + 2]) or any(
+        rows[y + 3 :]
+    ):
+        return None
+    if rows[y - 2]:
+        return None
+    # agy can hard-wrap a long upstream error on narrow terminals.
+    block = rows[: y - 2]
+    index = len(block) - 1
+    while index > 0 and not block[index].startswith("Error ID: "):
+        index -= 1
+    if not block[index].startswith("Error ID: ") or not all(block[index:]):
+        return None
+    match = ERROR_ID.fullmatch("".join(line.lstrip() for line in block[index:]))
+    if not match:
+        return None
+    warning = index - 1
+    while warning >= 0 and not block[warning].startswith("⚠ "):
+        if not block[warning] or block[warning].startswith(
+            (">", "Error ID:", "●", "─")
+        ):
+            return None
+        warning -= 1
+    if warning < 0:
+        return None
+    lines = [line.strip() for line in block[warning:index]]
+    for separator in (" ", ""):
+        message = separator.join(lines).removeprefix("⚠ ")
+        if message == NETWORK:
+            return Event("network", match[1])
+        if LIMIT.fullmatch(message):
+            # Only fold additional lines for a delimited upstream payload.
+            if len(lines) == 1 or (" - {" in message and message.endswith("}")):
+                return Event("429", match[1])
+        if VERIFY.fullmatch(message):
+            return Event("403", match[1])
+    return None
+
+
+@dataclass
+class PaneState:
+    identity: str
+    pending: Event | None = None
+    due: float = 0
+    sent: deque[str] = field(default_factory=lambda: deque(maxlen=128))
+
+    def ready(self, event: Event | None, now: float) -> bool:
+        # A redraw can briefly hide an error. A timer alone is never
+        # actionable. Only the same live ID can use the original deadline.
+        if event is None or event.error_id in self.sent:
+            return False
+        if event != self.pending:
+            self.pending = event
+            self.due = now + (VERIFY_DELAY if event.kind == "403" else 0)
+        return now >= self.due
+
+
+def parse_row(row: str) -> dict[str, str] | None:
+    # Only validated numeric identifiers, dimensions and fixed flags ever
+    # enter an if-shell format. No session names or pane content are expanded.
+    values = row.split("|")
+    if len(values) != len(FIELDS):
+        return None
+    info = dict(zip(FIELDS, values))
+    for name, prefix in (("session_id", "$"), ("window_id", "@"), ("pane_id", "%")):
+        if not info[name].startswith(prefix) or not info[name][1:].isdigit():
+            return None
+    if not all(
+        info[name].isdigit()
+        for name in ("pid", "pane_pid", "cursor_y", "pane_width", "pane_height")
+    ):
+        return None
+    return info
+
+
+def capture(socket: str, pane: str, y: int) -> Event | None:
+    # Keep physical rows aligned with cursor_y, even after a pane resize.
+    screen = tmux(socket, "capture-pane", "-p", "-t", pane)
+    return terminal_event(screen, y) if screen is not None else None
+
+
+def submit(socket: str, row: str, identity: str, event: Event) -> bool:
+    info = parse_row(row)
+    if info is None or not REQUIRED.items() <= info.items():
+        return False
+    pane = info["pane_id"]
+    if capture(socket, pane, int(info["cursor_y"])) != event:
+        return False
+    if agy_identity(int(info["pane_pid"])) != identity:
+        return False
+    # Recheck the full target, cursor, mode, sync and enable flag in tmux's
+    # command queue. A single send-keys writes literal Continue and real Enter.
+    result = tmux(
+        socket,
+        "if-shell",
+        "-t",
+        pane,
+        "-F",
+        f"#{{==:{FORMAT},{row}}}",
+        f"send-keys -t {pane} Continue Enter ; display-message -p submitted",
+        "display-message -p skipped",
+    )
+    return result == "submitted\n"
+
+
+def watch(socket: str) -> int:
+    server = tmux(socket, "display-message", "-p", "#{pid}")
+    if not server or not server.strip().isdigit():
+        return 1
+    server = server.strip()
+    cache = Path.home() / ".cache/tmux-agy-auto-continue"
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = (cache / f"{server}.lock").open("a+")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return 0
+    lock.seek(0)
+    lock.truncate()
+    lock.write(f"{os.getpid()}\n")
+    lock.flush()
+    states: dict[str, PaneState] = {}
+    log(f"watching agy on tmux server {server}")
+    while True:
+        result = tmux(
+            socket,
+            "list-panes",
+            "-a",
+            "-F",
+            FORMAT,
+            "-f",
+            "#{==:#{pane_current_command},agy}",
+        )
+        if result is None:
+            return 0
+        seen = set()
+        for row in result.splitlines():
+            info = parse_row(row)
+            if info is None:
+                continue
+            if info["pid"] != server:
+                return 0
+            pane = info["pane_id"]
+            seen.add(pane)
+            if not REQUIRED.items() <= info.items():
+                continue
+            identity = agy_identity(int(info["pane_pid"]))
+            if identity is None:
+                continue
+            state = states.get(pane)
+            if state is None or state.identity != identity:
+                state = states[pane] = PaneState(identity)
+                log(f"verified agy pane {pane}")
+            event = capture(socket, pane, int(info["cursor_y"]))
+            previous = state.pending
+            if not state.ready(event, time.monotonic()):
+                if state.pending != previous:
+                    due = time.strftime(
+                        "%Y-%m-%d %H:%M:%S %Z",
+                        time.localtime(time.time() + VERIFY_DELAY),
+                    )
+                    log(f"pane {pane} verification 403 scheduled for {due}")
+                continue
+            if event is not None and submit(socket, row, identity, event):
+                state.sent.append(event.error_id)
+                state.pending = None
+                log(f"pane {pane} submitted Continue + Enter for {event.kind}")
+        for pane in states.keys() - seen:
+            del states[pane]
+        time.sleep(POLL_SECONDS)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--socket", required=True)
+    args = parser.parse_args()
+    raise SystemExit(watch(args.socket))
