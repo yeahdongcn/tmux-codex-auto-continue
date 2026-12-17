@@ -3,8 +3,9 @@
 ## Unreleased
 
 - Add an optional agy watcher that discovers native agy processes in existing
-  and future tmux sessions. Retry account verification 403s after an hour and
-  retry network failures and 429s immediately. Keep Codex controls independent.
+  and future tmux sessions. Retry account verification 403s immediately up to
+  three times per continuous failure, and retry network failures and 429s
+  immediately. Keep Codex controls independent.
 
 ## v0.2.11 - 2026-09-04
 

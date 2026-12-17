@@ -104,18 +104,24 @@ action sends `Continue` and a real Enter to the matching pane.
 
 | Live agy warning | When to send |
 | --- | --- |
-| `Error code: 403` with `Verify your account to continue.` | One hour from first observing this error at an idle prompt |
+| `Error code: 403` with `Verify your account to continue.` | Immediately, up to three retries per sequence of consecutive verification failures |
 | `There was a network issue connecting to the server, please try again.` | Immediately |
 | `Error code: 429` or `429 Too Many Requests` | Immediately |
 
 A retry requires the same warning and UUID-style `Error ID` directly above
-an empty `>` prompt with the `? for shortcuts` footer. If the turn has resumed,
-the old deadline cannot trigger a send. Other 403s, drafts, copy mode, linked
-windows and synchronized panes are skipped. A new ID can trigger a new retry,
-so repeated errors can consume additional requests. Verification may still
-require manual action. Deadlines and the most recent 128 submitted IDs per
-pane are kept in memory. On watcher restart, a still-visible error is treated
-as newly observed.
+an empty `>` prompt with the `? for shortcuts` footer. The watcher skips other
+403s, drafts, copy mode, linked windows and synchronized panes.
+
+Each pane tracks its own retries. The first verification 403 triggers one
+`Continue` and Enter. If that retry fails with a new verification error ID,
+the watcher retries again, up to three sends in total. A fourth consecutive
+403 gets no input. Account verification may still require manual action.
+
+The count resets after two consecutive polls show normal output and an
+idle prompt, or after a retry for a network error or 429. The watcher keeps
+the count and the last 128 submitted IDs in memory for each agy process.
+It skips those IDs even after the counter resets. Restarting agy or the
+watcher clears this history.
 
 Use the independent agy switch to pause or resume all agy retries. The Codex
 shortcut (`prefix` + `A`) continues to control Codex only.

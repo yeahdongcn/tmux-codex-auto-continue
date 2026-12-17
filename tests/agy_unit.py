@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test agy prompt recognition and per-process retry deadlines without sleeping."""
+"""Test agy prompt recognition and per-process retry limits."""
 
 import runpy
 from unittest.mock import patch
@@ -8,6 +8,7 @@ from agy_integration import LIMIT, NETWORK, VERIFY, WATCHER
 
 watcher = runpy.run_path(str(WATCHER))
 terminal_event = watcher["terminal_event"]
+idle_prompt = watcher["idle_prompt"]
 PaneState = watcher["PaneState"]
 Event = watcher["Event"]
 ERROR_ID = "12345678-1234-1234-1234-123456789abc-12345"
@@ -23,6 +24,11 @@ def screen(message: str) -> str:
 
 def event(text: str):
     return terminal_event(text, len(text.splitlines()) - 3)
+
+
+def idle() -> str:
+    rule = "─" * 80
+    return f"previous output\n\n{rule}\n>\n{rule}\n? for shortcuts   auto · Gemini 4 Carbon · high\n"
 
 
 def main() -> None:
@@ -62,24 +68,60 @@ def main() -> None:
     ):
         assert event(invalid) is None
     assert terminal_event(text, 3) is None
+    idle_text = idle()
+    assert idle_prompt(idle_text, len(idle_text.splitlines()) - 3)
+    assert not idle_prompt(text, len(text.splitlines()) - 3)
 
-    # Distinct IDs have independent deadlines, even for identical messages.
+    # Each 403 retry may fail with a new ID. A failed submission, duplicate
+    # frame or redraw must neither consume nor replenish the three attempts.
     state = PaneState("pane-a")
-    assert not state.ready(verify, 10)
-    assert not state.ready(verify, 3609.999)
-    assert not state.ready(None, 3610)
-    assert state.ready(verify, 3610)
-    state.sent.append(verify.error_id)
-    assert not state.ready(verify, 8000)
+    for i in range(3):
+        failure = Event("403", f"{ERROR_ID[:-5]}{12345 + i}")
+        assert state.ready(failure)
+        assert state.ready(failure)
+        state.submitted(failure)
+        assert not state.ready(failure)
+        assert not state.ready(None)
     new = Event("403", "new")
-    assert not state.ready(new, 8000)
-    assert not state.ready(new, 11599)
-    assert state.ready(new, 11600)
-    other = PaneState("pane-b")
-    assert not other.ready(new, 11600)
-    assert other.ready(Event("network", "n"), 11600)
-    assert other.ready(Event("429", "r"), 11600)
-    assert not other.ready(new, 11601)
+    assert not state.ready(new)
+    assert not state.ready(None)
+    assert not state.ready(new)
+    assert PaneState("pane-b").ready(new)
+
+    # Network and 429 retries remain immediate even at the 403 limit.
+    for kind in ("network", "429"):
+        other = Event(kind, kind)
+        assert state.ready(other)
+        assert not state.ready(new)
+        state.submitted(other)
+        assert not state.ready(other)
+        assert not state.ready(verify)
+        for i in range(3):
+            failure = Event("403", f"{kind}-{i}")
+            assert state.ready(failure)
+            state.submitted(failure)
+        assert not state.ready(new)
+    # One clean frame amid redraws, a draft, a busy turn or an unsupported
+    # error must not replenish the retry count.
+    y = len(idle_text.splitlines()) - 3
+    for invalid in (
+        "",
+        idle_text.replace("previous output", ""),
+        idle_text.replace("previous output", "> Continue"),
+        idle_text.replace("previous output", "⚠ Other error"),
+        idle_text.replace("previous output", "Error ID: malformed"),
+        idle_text.replace("? for shortcuts", "esc to cancel"),
+        idle_text.replace("\n>\n", "\n> draft\n"),
+        idle_text + "more output\n",
+    ):
+        assert state.observe(idle_text, y) is None
+        assert state.observe(invalid, y) is None
+        assert not state.ready(new)
+    assert state.observe(idle_text, y) is None
+    assert not state.ready(new)
+    assert state.observe(idle_text, y) is None
+    assert state.ready(new)
+    assert not state.ready(verify)
 
     # No send after a pane changes owner or stops showing the same error.
     row = "|".join(

@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 POLL_SECONDS = 0.5
-VERIFY_DELAY = 60 * 60
+MAX_VERIFY_RETRIES = 3
 NETWORK = "There was a network issue connecting to the server, please try again."
 ERROR_ID = re.compile(
     r"Error ID: ([\da-fA-F]{8}(?:-[\da-fA-F]{4}){3}-[\da-fA-F]{12}(?:-\d+)?)"
@@ -100,21 +100,26 @@ class Event:
     error_id: str
 
 
-def terminal_event(screen: str, y: int) -> Event | None:
-    """Inspect only the error immediately above agy's empty live composer."""
+def prompt_output(screen: str, y: int) -> list[str]:
+    """Return the rows above an empty, idle composer, or no rows if busy."""
     rows = [line.rstrip() for line in screen.splitlines()]
-    if y < 4 or y + 2 >= len(rows) or rows[y] != ">":
-        return None
+    if y < 3 or y + 2 >= len(rows) or rows[y] != ">" or rows[y - 2]:
+        return []
     if not re.fullmatch("─{20,}", rows[y - 1]) or rows[y + 1] != rows[y - 1]:
-        return None
+        return []
     if not re.fullmatch(r"\? for shortcuts(?: +.*)?", rows[y + 2]) or any(
         rows[y + 3 :]
     ):
-        return None
-    if rows[y - 2]:
+        return []
+    return rows[: y - 2]
+
+
+def terminal_event(screen: str, y: int) -> Event | None:
+    """Inspect only the error immediately above agy's empty live composer."""
+    block = prompt_output(screen, y)
+    if len(block) < 2:
         return None
     # agy can hard-wrap a long upstream error on narrow terminals.
-    block = rows[: y - 2]
     index = len(block) - 1
     while index > 0 and not block[index].startswith("Error ID: "):
         index -= 1
@@ -146,22 +151,49 @@ def terminal_event(screen: str, y: int) -> Event | None:
     return None
 
 
+def idle_prompt(screen: str, y: int) -> bool:
+    """Require actual output, not a blank redraw or an echoed Continue."""
+    output = prompt_output(screen, y)
+    while output and not output[-1]:
+        output.pop()
+    if not output or output[-1].lstrip().startswith(">"):
+        return False
+    # Reject unsupported or wrapped warnings in the last output block.
+    for line in reversed(output):
+        if not line or line.startswith(">"):
+            break
+        if line.lstrip().startswith(("⚠", "Error ID:")):
+            return False
+    return True
+
+
 @dataclass
 class PaneState:
     identity: str
-    pending: Event | None = None
-    due: float = 0
+    verify_retries: int = 0
+    idle_seen: bool = False
     sent: deque[str] = field(default_factory=lambda: deque(maxlen=128))
 
-    def ready(self, event: Event | None, now: float) -> bool:
-        # A redraw can briefly hide an error. A timer alone is never
-        # actionable. Only the same live ID can use the original deadline.
+    def observe(self, screen: str, y: int) -> Event | None:
+        event = terminal_event(screen, y)
+        # Require two clean polls before replenishing retries. agy can
+        # momentarily show the idle footer while redrawing a failed turn.
+        idle = self.verify_retries > 0 and event is None and idle_prompt(screen, y)
+        if idle and self.idle_seen:
+            self.verify_retries = 0
+        self.idle_seen = idle
+        return event
+
+    def ready(self, event: Event | None) -> bool:
+        # Each failed retry can produce a fresh ID. A redraw or working
+        # screen between failures must not grant three more attempts.
         if event is None or event.error_id in self.sent:
             return False
-        if event != self.pending:
-            self.pending = event
-            self.due = now + (VERIFY_DELAY if event.kind == "403" else 0)
-        return now >= self.due
+        return event.kind != "403" or self.verify_retries < MAX_VERIFY_RETRIES
+
+    def submitted(self, event: Event) -> None:
+        self.sent.append(event.error_id)
+        self.verify_retries = self.verify_retries + 1 if event.kind == "403" else 0
 
 
 def parse_row(row: str) -> dict[str, str] | None:
@@ -231,15 +263,9 @@ def watch(socket: str) -> int:
     states: dict[str, PaneState] = {}
     log(f"watching agy on tmux server {server}")
     while True:
-        result = tmux(
-            socket,
-            "list-panes",
-            "-a",
-            "-F",
-            FORMAT,
-            "-f",
-            "#{==:#{pane_current_command},agy}",
-        )
+        # Keep retry counts while another program briefly owns the tty.
+        # Only capture a pane after verifying the foreground agy process.
+        result = tmux(socket, "list-panes", "-a", "-F", FORMAT)
         if result is None:
             return 0
         seen = set()
@@ -251,29 +277,27 @@ def watch(socket: str) -> int:
                 return 0
             pane = info["pane_id"]
             seen.add(pane)
-            if not REQUIRED.items() <= info.items():
-                continue
-            identity = agy_identity(int(info["pane_pid"]))
-            if identity is None:
-                continue
             state = states.get(pane)
+            identity = None
+            if REQUIRED.items() <= info.items():
+                identity = agy_identity(int(info["pane_pid"]))
+            if identity is None:
+                if state is not None:
+                    state.idle_seen = False
+                continue
             if state is None or state.identity != identity:
                 state = states[pane] = PaneState(identity)
                 log(f"verified agy pane {pane}")
-            event = capture(socket, pane, int(info["cursor_y"]))
-            previous = state.pending
-            if not state.ready(event, time.monotonic()):
-                if state.pending != previous:
-                    due = time.strftime(
-                        "%Y-%m-%d %H:%M:%S %Z",
-                        time.localtime(time.time() + VERIFY_DELAY),
-                    )
-                    log(f"pane {pane} verification 403 scheduled for {due}")
+            screen = tmux(socket, "capture-pane", "-p", "-t", pane)
+            event = state.observe(screen or "", int(info["cursor_y"]))
+            if event is None or not state.ready(event):
                 continue
-            if event is not None and submit(socket, row, identity, event):
-                state.sent.append(event.error_id)
-                state.pending = None
-                log(f"pane {pane} submitted Continue + Enter for {event.kind}")
+            if submit(socket, row, identity, event):
+                state.submitted(event)
+                reason = event.kind
+                if event.kind == "403":
+                    reason += f" ({state.verify_retries}/{MAX_VERIFY_RETRIES})"
+                log(f"pane {pane} submitted Continue + Enter for {reason}")
         for pane in states.keys() - seen:
             del states[pane]
         time.sleep(POLL_SECONDS)
